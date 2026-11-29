@@ -1,0 +1,110 @@
+name: buffett-assistant
+
+# ---------------------------------------------------------------------------
+# 本地依赖服务：
+#   postgres          -> 127.0.0.1:15432   (对应 .env 的 DB_URI)
+#   opensandbox-server-> 127.0.0.1:8080    (sandbox SDK 默认 OPEN_SANDBOX_DOMAIN)
+#
+# 应用本身（main.py / uvicorn :8089）在宿主机跑，不进容器。
+# 启动：docker compose up -d
+# 首次启动 opensandbox-server 会去 pull 沙箱镜像（python:3.12 / opensandbox/execd），
+# 国内网络可在 Docker Desktop 里配置 registry mirror，或改用下方注释里的阿里云镜像。
+# ---------------------------------------------------------------------------
+
+configs:
+  opensandbox-config:
+    content: |
+      [server]
+      host = "0.0.0.0"
+      port = 8080
+      # api_key 留空 = 本地开发无鉴权；非交互启动必须显式确认（见下方环境变量）。
+      # 如需鉴权：在这里填 api_key，并给应用设置 OPEN_SANDBOX_API_KEY。
+
+      [proxy]
+      # 服务端在容器内，沙箱容器由宿主机 docker daemon 创建（走 bridge 网络）。
+      # 走宿主机已发布的端口，而不是容器内不可达的沙箱 IP。
+      resolve_internal = false
+
+      [log]
+      level = "INFO"
+
+      [runtime]
+      type = "docker"
+      execd_image = "opensandbox/execd:v1.1.0"
+      # execd_image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/execd:v1.1.0"
+
+      [egress]
+      image = "opensandbox/egress:v1.1.7"
+      # image = "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/egress:v1.1.7"
+      readiness_timeout_seconds = 30.0
+
+      [store]
+      type = "sqlite"
+      path = "/root/.opensandbox/opensandbox.db"
+
+      [docker]
+      network_mode = "bridge"
+      # 应用(SDK)在宿主机上，所以端点返回 127.0.0.1:<host_port>。
+      # 若把应用也放进容器，这里要改成 host.docker.internal。
+      host_ip = "127.0.0.1"
+      # 沙箱端口只发布在回环地址上，不暴露到局域网。
+      # 注意：若启用 networkPolicy / egress sidecar，其就绪探测从容器内访问不到 127.0.0.1，
+      #       此时需改为 0.0.0.0 且 host_ip 用 host.docker.internal。
+      publish_host = "127.0.0.1"
+      port_range_min = 40000
+      port_range_max = 60000
+      drop_capabilities = ["AUDIT_WRITE", "MKNOD", "NET_ADMIN", "NET_RAW", "SYS_ADMIN", "SYS_MODULE", "SYS_PTRACE", "SYS_TIME", "SYS_TTY_CONFIG"]
+      no_new_privileges = true
+      pids_limit = 4096
+
+      [ingress]
+      mode = "direct"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: buffett-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: root
+      POSTGRES_DB: deepagents
+      # 中文内容排序/大小写行为更接近预期
+      LANG: C.UTF-8
+    ports:
+      - "127.0.0.1:15432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d deepagents"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  opensandbox-server:
+    # 版本与 SDK 对齐：opensandbox==1.2.1  ->  release-1.2.1
+    # 拉不动 Docker Hub 时改用阿里云：
+    # image: sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/server:release-1.2.1
+    image: opensandbox/server:release-1.2.1
+    container_name: buffett-opensandbox
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # 复用宿主机 docker daemon 来创建沙箱容器（Windows 下由 Docker Desktop 提供）
+      - /var/run/docker.sock:/var/run/docker.sock
+      # sqlite 元数据（snapshot/template），保留以免重启后丢失
+      - opensandbox-data:/root/.opensandbox
+    configs:
+      - source: opensandbox-config
+        target: /etc/opensandbox/config.toml
+    environment:
+      - SANDBOX_CONFIG_PATH=/etc/opensandbox/config.toml
+      # 未配置 server.api_key 时，容器内非交互启动必须显式确认
+      - OPENSANDBOX_INSECURE_SERVER=YES
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  pgdata:
+  opensandbox-data:
